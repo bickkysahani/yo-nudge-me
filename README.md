@@ -33,7 +33,7 @@ Then start a new session. You should hear "Yahoo!" once, which means it's workin
 /yo volume <0-100>             set the volume (default 50)
 ```
 
-The built-in sounds are `letsgo`, `yahoo`, `pipe` and `powerup`.
+The built-in sounds are `letsgo`, `yahoo`, `pipe` and `powerup`, plus two spoken ones: `ava-approve` ("Claude needs your approval") and `ava-done` ("Claude is done").
 
 ## Add your own sounds
 
