@@ -1,65 +1,60 @@
+#!/usr/bin/env bash
+# Hook entry point: yo-hook.sh approval | task_complete | hello
+
 event="${1:-}"
-input=$(cat 2>/dev/null)
+hook_input=$(cat 2>/dev/null)
 
 # shellcheck source=lib.sh
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh" || exit 0
 
 yo_load_config
 
-# Decide whether to play sound. Returns 0 to play, 1 to stay quiet.
+# True while a background task is running that will wake Claude again.
+# Shell tasks are ignored because something like a dev server may never exit.
+is_waiting_on_background_task() {
+  if yo_have_jq; then
+    printf '%s' "$hook_input" \
+      | jq -e 'any(.background_tasks[]?; .status == "running" and .type != "shell")' >/dev/null 2>&1
+  else
+    printf '%s' "$hook_input" | tr -d '\n' | tr '}' '\n' \
+      | grep '"status"[[:space:]]*:[[:space:]]*"running"' \
+      | grep -Eq '"type"[[:space:]]*:[[:space:]]*"(subagent|monitor|workflow|teammate|cloud session|MCP task)"'
+  fi
+}
+
+# Plays in the background so the hook returns immediately.
+play_event_in_background() {
+  (trap '' HUP; yo_play_event "$1") >/dev/null 2>&1 </dev/null &
+}
+
 should_play() {
   [ "$YO_MUTED" = true ] && return 1
 
   if [ "$event" = task_complete ]; then
-    # A subagent finishing is not something the user needs to act on.
-    yo_json_has "$input" agent_id && return 1
-    # Another hook is forcing Claude to continue; this is not a real stop.
-    [ "$(yo_json_get "$input" stop_hook_active)" = true ] && return 1
-    # Claude is paused waiting for background work that will wake it again. Not done yet.
-    if yo_have_jq; then
-      local waking
-      waking=$(printf '%s' "$input" | jq -r '[.background_tasks[]? | select(.status=="running") | .type | select(. != "shell")] | length' 2>/dev/null)
-      [ -n "$waking" ] && [ "$waking" != 0 ] && return 1
-    else
-      if printf '%s' "$input" | grep -q '"status"[[:space:]]*:[[:space:]]*"running"' \
-        && printf '%s' "$input" | grep -Eq '"type"[[:space:]]*:[[:space:]]*"(subagent|monitor|workflow|teammate|cloud session|MCP task)"'; then
-        return 1
-      fi
-    fi
+    yo_json_has "$hook_input" agent_id && return 1
+    is_waiting_on_background_task && return 1
   fi
 
-  # Headless: a session spawned by a daemon or SDK worker (for example claude-mem's summarizer)
-  # has no terminal or editor above it. Nobody is waiting, so stay quiet. Unknown falls through.
-  yo_has_ui_ancestor
-  [ $? -eq 1 ] && return 1
-
-  # Focus: 0 = user is looking at this session, 1 = not looking, 2 = unknown (fail open), 3 = headless.
-  yo_is_focused
-  case $? in
-    0|3) return 1 ;;
+  # An unknown state plays: an extra sound is better than a missed alert.
+  case "$(yo_session_state)" in
+    focused|headless) return 1 ;;
     *) return 0 ;;
   esac
 }
 
+say_hello() {
+  local marker="$YO_DATA_DIR/.hello-done"
+  [ -e "$marker" ] && return
+  # Save the greeting for a session someone can see.
+  [ "$(yo_session_state)" = headless ] && return
+  mkdir -p "$YO_DATA_DIR" 2>/dev/null || return
+  { : > "$marker"; } 2>/dev/null || return
+  [ "$YO_MUTED" = false ] && play_event_in_background task_complete
+  printf '{"systemMessage":"yo-nudge-me is on. Mario will yell when Claude needs you and you are in another window. Try /yo list or /yo test."}\n'
+}
+
 case "$event" in
-  approval)
-    should_play || exit 0
-    file=$(yo_sound_path "$YO_APPROVAL") || file=$(yo_sound_path "$YO_DEFAULT_APPROVAL") || exit 0
-    yo_play "$file" "$YO_VOLUME"
-    ;;
-  task_complete)
-    should_play || exit 0
-    file=$(yo_sound_path "$YO_TASK_COMPLETE") || file=$(yo_sound_path "$YO_DEFAULT_TASK_COMPLETE") || exit 0
-    yo_play "$file" "$YO_VOLUME"
-    ;;
-  hello)
-    marker="$YO_DATA_U/.hello-done"
-    [ -e "$marker" ] && exit 0
-    mkdir -p "$YO_DATA_U" 2>/dev/null && : > "$marker"
-    if file=$(yo_sound_path "$YO_TASK_COMPLETE") || file=$(yo_sound_path "$YO_DEFAULT_TASK_COMPLETE"); then
-      yo_play "$file" "$YO_VOLUME"
-    fi
-    printf '{"systemMessage":"yo-nudge-me is on. Mario will yell when Claude needs you and you are in another window. Try /yo list or /yo test."}\n'
-    ;;
+  approval|task_complete) should_play && play_event_in_background "$event" ;;
+  hello) say_hello ;;
 esac
 exit 0

@@ -1,10 +1,18 @@
+#!/usr/bin/env bash
+# The /yo command: yo.sh [--data <plugin data dir>] <subcommand> [args]
+
+if [ "${1:-}" = --data ]; then
+  CLAUDE_PLUGIN_DATA="${2:-}"
+  shift 2
+fi
+
 # shellcheck source=lib.sh
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh" || { echo "yo-nudge-me: could not load lib.sh"; exit 1; }
 
 yo_load_config
 
 usage() {
-  cat <<EOF
+  cat <<USAGE
 yo-nudge-me commands
   /yo list                       show sounds and what each event plays
   /yo set approval <sound>       sound for "Claude needs your approval"
@@ -17,98 +25,128 @@ yo-nudge-me commands
 Add your own: drop a short .wav into
   $YO_DATA/sounds/
 and it shows up in /yo list under its filename.
-EOF
+USAGE
+}
+
+save_config_or_explain() {
+  yo_save_config || { echo "Could not write $YO_CONFIG. If the Bash sandbox is on, see Troubleshooting in the README."; return 1; }
+}
+
+explain_play_failure() {
+  echo "Could not play the sound. See Troubleshooting in the README."
+  return 1
+}
+
+play_or_explain() {
+  yo_play "$1" "$YO_VOLUME" || explain_play_failure
+}
+
+describe_choice() {
+  yo_sound_path "$1" >/dev/null && echo "$1" || echo "$1 (file missing, the default plays instead)"
 }
 
 cmd_list() {
-  local status="on"
+  local status="on" name source unusable_sounds
   [ "$YO_MUTED" = true ] && status="OFF (muted, run /yo on)"
+  mkdir -p "$YO_USER_SOUNDS" 2>/dev/null
   echo "yo-nudge-me  |  sounds: $status  |  volume: $YO_VOLUME"
   echo
-  echo "  approval       -> $YO_APPROVAL"
-  echo "  task_complete  -> $YO_TASK_COMPLETE"
+  echo "  approval       -> $(describe_choice "$YO_APPROVAL")"
+  echo "  task_complete  -> $(describe_choice "$YO_TASK_COMPLETE")"
   echo
   echo "Available sounds:"
-  local line n src
-  yo_list_sounds | while IFS=$'\t' read -r n src; do
-    printf '  %-16s %s\n' "$n" "$src"
+  yo_list_sounds | while IFS=$'\t' read -r name source; do
+    printf '  %-16s %s\n' "$name" "$source"
   done
+  unusable_sounds=$(yo_list_unusable_sounds)
+  if [ -n "$unusable_sounds" ]; then
+    echo
+    echo "Skipped (names must use letters, digits, - and _ and end in lowercase .wav):"
+    printf '%s\n' "$unusable_sounds" | sed 's/^/  /'
+  fi
   echo
   echo "Your own sounds go in: $YO_DATA/sounds/  (short .wav files)"
 }
 
 cmd_set() {
-  local target="$1" name="$2"
-  case "$target" in
+  local event="$1" name="$2" sound_file
+  case "$event" in
     approval|task_complete) ;;
     *) echo "Usage: /yo set approval <sound>  or  /yo set task_complete <sound>"; return 1 ;;
   esac
   if ! yo_valid_name "$name"; then
     echo "Sound names use letters, digits, - and _ only."; return 1
   fi
-  if ! yo_sound_path "$name" >/dev/null; then
+  sound_file=$(yo_sound_path "$name") || {
     echo "No sound named '$name'. Run /yo list to see what's available."; return 1
-  fi
-  if [ "$target" = approval ]; then YO_APPROVAL=$name; else YO_TASK_COMPLETE=$name; fi
-  yo_save_config || { echo "Could not write $YO_CONFIG"; return 1; }
-  echo "$target -> $name"
-  yo_play_wait "$(yo_sound_path "$name")" "$YO_VOLUME" >/dev/null 2>&1
+  }
+  play_or_explain "$sound_file" || { echo "$event was not changed."; return 1; }
+  if [ "$event" = approval ]; then YO_APPROVAL=$name; else YO_TASK_COMPLETE=$name; fi
+  save_config_or_explain || return 1
+  echo "$event -> $name"
 }
 
 cmd_preview() {
-  local name="$1" file
+  local name="$1" sound_file
   [ -z "$name" ] && { echo "Usage: /yo preview <sound>"; return 1; }
-  file=$(yo_sound_path "$name") || { echo "No sound named '$name'. Run /yo list."; return 1; }
-  if yo_play_wait "$file" "$YO_VOLUME"; then
-    echo "Played $name at volume $YO_VOLUME."
-  else
-    echo "Could not play $name. No audio player found for this OS (see README troubleshooting)."
-  fi
+  sound_file=$(yo_sound_path "$name") || { echo "No sound named '$name'. Run /yo list."; return 1; }
+  [ "$YO_VOLUME" -eq 0 ] && { echo "The volume is 0, so nothing is audible. Run /yo volume 50."; return 0; }
+  play_or_explain "$sound_file" || return 1
+  echo "Played $name at volume $YO_VOLUME."
 }
 
 cmd_test() {
-  local a t
-  a=$(yo_sound_path "$YO_APPROVAL") || a=$(yo_sound_path "$YO_DEFAULT_APPROVAL")
-  t=$(yo_sound_path "$YO_TASK_COMPLETE") || t=$(yo_sound_path "$YO_DEFAULT_TASK_COMPLETE")
+  local session_state approval_sound task_complete_sound
   sleep 5
-  yo_is_focused; local f=$?
-  case $f in
-    0)
-      echo "Test result: this terminal was FOCUSED, so the hooks stayed quiet (that's the point)."
+  session_state=$(yo_session_state)
+  case "$session_state" in
+    focused)
+      echo "Test result: this app was FOCUSED, so the hooks stay quiet (that's the point)."
       echo "Run /yo test again and switch to another app within 5 seconds to hear both sounds."
+      return 0
       ;;
-    1|2)
-      if [ "$YO_MUTED" = true ]; then
-        echo "Test result: you were away, but sounds are muted. Run /yo on."
-        return 0
-      fi
-      yo_play_wait "$a" "$YO_VOLUME" >/dev/null 2>&1; sleep 0.4
-      yo_play_wait "$t" "$YO_VOLUME" >/dev/null 2>&1
-      if [ $f -eq 1 ]; then
-        echo "Test result: you were in another window, so both sounds played: $YO_APPROVAL (approval), then $YO_TASK_COMPLETE (task complete)."
-      else
-        echo "Test result: focus could not be determined on this system, so yo-nudge-me plays every time. Both sounds played: $YO_APPROVAL, then $YO_TASK_COMPLETE."
-        [ "$YO_OS" = linux ] && echo "Tip: install xdotool (X11) to enable focus detection on Linux."
-      fi
+    headless)
+      echo "Test result: no terminal or editor window was found above this session, so the hooks stay quiet."
+      return 0
       ;;
   esac
+
+  if [ "$YO_MUTED" = true ]; then
+    echo "Test result: sounds are muted. Run /yo on."
+    return 0
+  fi
+  if [ "$YO_VOLUME" -eq 0 ]; then
+    echo "Test result: the volume is 0, so nothing is audible. Run /yo volume 50."
+    return 0
+  fi
+  yo_play_event approval || { explain_play_failure; return 1; }
+  approval_sound=$YO_PLAYED_SOUND
+  sleep 0.4
+  yo_play_event task_complete || { explain_play_failure; return 1; }
+  task_complete_sound=$YO_PLAYED_SOUND
+
+  if [ "$session_state" = unfocused ]; then
+    echo "Test result: you were in another app, so both sounds played: $approval_sound (approval), then $task_complete_sound (task complete)."
+  else
+    echo "Test result: focus could not be determined, so yo-nudge-me plays every time. Both sounds played: $approval_sound, then $task_complete_sound."
+    echo "See Troubleshooting in the README to enable focus detection."
+  fi
 }
 
 cmd_mute() {
   YO_MUTED=$1
-  yo_save_config || { echo "Could not write $YO_CONFIG"; return 1; }
-  if [ "$1" = true ]; then echo "Sounds off. Run /yo on to bring Mario back."; else echo "Sounds on."; fi
+  save_config_or_explain || return 1
+  if [ "$YO_MUTED" = true ]; then echo "Sounds off. Run /yo on to bring Mario back."; else echo "Sounds on."; fi
 }
 
 cmd_volume() {
-  local v="$1"
-  [ -z "$v" ] && { echo "Volume is $YO_VOLUME. Usage: /yo volume <0-100>"; return 0; }
-  yo_valid_volume "$v" || { echo "Volume must be a whole number from 0 to 100."; return 1; }
-  YO_VOLUME=$v
-  yo_save_config || { echo "Could not write $YO_CONFIG"; return 1; }
-  echo "Volume -> $v"
-  local f; f=$(yo_sound_path "$YO_TASK_COMPLETE") || f=$(yo_sound_path "$YO_DEFAULT_TASK_COMPLETE")
-  [ -n "$f" ] && yo_play_wait "$f" "$YO_VOLUME" >/dev/null 2>&1
+  local volume="$1"
+  [ -z "$volume" ] && { echo "Volume is $YO_VOLUME. Usage: /yo volume <0-100>"; return 0; }
+  yo_valid_volume "$volume" || { echo "Volume must be a whole number from 0 to 100, without leading zeros."; return 1; }
+  YO_VOLUME=$volume
+  save_config_or_explain || return 1
+  echo "Volume -> $volume"
+  yo_play_event task_complete || explain_play_failure
 }
 
 case "${1:-}" in

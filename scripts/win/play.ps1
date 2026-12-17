@@ -1,5 +1,5 @@
-# yo-nudge-me Windows playback: play.ps1 -Path sound.wav -Volume 0.5
-# Tries WPF MediaPlayer (volume control), falls back to SoundPlayer (full volume).
+# Usage: play.ps1 -Path sound.wav -Volume 0.5
+# MediaPlayer supports volume; the SoundPlayer fallback always plays at full volume.
 
 param(
     [Parameter(Mandatory = $true)][string]$Path,
@@ -7,7 +7,7 @@ param(
 )
 
 $ErrorActionPreference = 'SilentlyContinue'
-if (-not (Test-Path -LiteralPath $Path)) { exit 0 }
+if (-not (Test-Path -LiteralPath $Path)) { exit 1 }
 if ($Volume -lt 0) { $Volume = 0 }
 if ($Volume -gt 1) { $Volume = 1 }
 
@@ -17,7 +17,7 @@ try {
     $player = New-Object System.Windows.Media.MediaPlayer
     $player.Open([Uri](Resolve-Path -LiteralPath $Path).Path)
 
-    # Wait until the file is opened and its length is known (up to 3 s).
+    # MediaPlayer opens files asynchronously; the duration is known once it is ready.
     $deadline = (Get-Date).AddSeconds(3)
     while (-not $player.NaturalDuration.HasTimeSpan -and (Get-Date) -lt $deadline) {
         Start-Sleep -Milliseconds 50
@@ -26,8 +26,8 @@ try {
     if ($player.NaturalDuration.HasTimeSpan) {
         $player.Volume = $Volume
         $player.Play()
-        $ms = [int]$player.NaturalDuration.TimeSpan.TotalMilliseconds + 300
-        Start-Sleep -Milliseconds $ms
+        $durationMs = [int]$player.NaturalDuration.TimeSpan.TotalMilliseconds + 300
+        Start-Sleep -Milliseconds $durationMs
         $player.Close()
         $played = $true
     }
@@ -39,9 +39,10 @@ catch { }
 
 if (-not $played) {
     try {
-        $sp = New-Object System.Media.SoundPlayer $Path
-        $sp.PlaySync()
+        $fallbackPlayer = New-Object System.Media.SoundPlayer $Path
+        $fallbackPlayer.PlaySync()
+        $played = $true
     }
     catch { }
 }
-exit 0
+if ($played) { exit 0 } else { exit 1 }

@@ -1,10 +1,10 @@
-# shared helpers 
+#!/usr/bin/env bash
+# Shared helpers, sourced by yo-hook.sh and yo.sh.
 
-# Root of the installed plugin (changes on update) and the persistent data dir (survives updates).
 YO_ROOT="${CLAUDE_PLUGIN_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
-YO_DATA="${CLAUDE_PLUGIN_DATA:-$HOME/.claude/plugins/data/yo-nudge-me}"
+YO_DATA="${CLAUDE_PLUGIN_DATA:-$HOME/.claude/plugins/data/yo-nudge-me-yo-nudge-me}"
 
-yo_os() {
+yo_detect_os() {
   case "$(uname -s 2>/dev/null)" in
     Darwin) echo mac ;;
     MINGW*|MSYS*|CYGWIN*) echo windows ;;
@@ -12,39 +12,35 @@ yo_os() {
     *) echo other ;;
   esac
 }
-YO_OS=$(yo_os)
+YO_OS=$(yo_detect_os)
 
-# On Windows (Git Bash) the plugin paths arrive as C:\... strings. Convert for bash use,
-# and convert back when handing a path to a Windows program.
-yo_upath() {
+# Git Bash receives C:\... paths but needs /c/... ones; Windows programs need the reverse.
+yo_to_unix_path() {
   if [ "$YO_OS" = windows ] && command -v cygpath >/dev/null 2>&1; then cygpath -u "$1"; else printf '%s' "$1"; fi
 }
-yo_wpath() {
+yo_to_windows_path() {
   if [ "$YO_OS" = windows ] && command -v cygpath >/dev/null 2>&1; then cygpath -w "$1"; else printf '%s' "$1"; fi
 }
 
-YO_ROOT_U=$(yo_upath "$YO_ROOT")
-YO_DATA_U=$(yo_upath "$YO_DATA")
-YO_CONFIG="$YO_DATA_U/config.json"
-YO_USER_SOUNDS="$YO_DATA_U/sounds"
-YO_BUILTIN_SOUNDS="$YO_ROOT_U/sounds"
-
-# ---------- defaults ----------
+YO_ROOT_DIR=$(yo_to_unix_path "$YO_ROOT")
+YO_DATA_DIR=$(yo_to_unix_path "$YO_DATA")
+YO_CONFIG="$YO_DATA_DIR/config.json"
+YO_USER_SOUNDS="$YO_DATA_DIR/sounds"
+YO_BUILTIN_SOUNDS="$YO_ROOT_DIR/sounds"
 
 YO_DEFAULT_APPROVAL=letsgo
 YO_DEFAULT_TASK_COMPLETE=yahoo
 YO_DEFAULT_VOLUME=50
 
-# ---------- tiny JSON readers ----------
-# jq when available (macOS ships it, most Linux distros have it), sed fallback for flat fields.
+# ---------- JSON ----------
 
 yo_have_jq() { command -v jq >/dev/null 2>&1; }
 
-# yo_json_get JSON KEY -> prints the value of a top-level key (string, number, or bool), or nothing.
+# Prints the value of a top-level key, or nothing.
 yo_json_get() {
   local json="$1" key="$2"
   if yo_have_jq; then
-    printf '%s' "$json" | jq -r --arg k "$key" '.[$k] // empty' 2>/dev/null
+    printf '%s' "$json" | jq -r --arg key "$key" '.[$key] // empty' 2>/dev/null | tr -d '\r'
   else
     printf '%s' "$json" | tr -d '\n' | sed -n \
       -e "s/.*\"$key\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p" \
@@ -52,130 +48,139 @@ yo_json_get() {
   fi
 }
 
-# yo_json_has JSON KEY -> exit 0 if the key exists at the top level.
 yo_json_has() {
   local json="$1" key="$2"
   if yo_have_jq; then
-    printf '%s' "$json" | jq -e --arg k "$key" 'has($k)' >/dev/null 2>&1
+    printf '%s' "$json" | jq -e --arg key "$key" 'has($key)' >/dev/null 2>&1
   else
     printf '%s' "$json" | grep -q "\"$key\"[[:space:]]*:"
   fi
 }
 
-# yo_json_escape STRING -> string safe to embed inside JSON double quotes.
-yo_json_escape() {
-  printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'
-}
-
 # ---------- config ----------
 
-yo_valid_name() { printf '%s' "$1" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$'; }
-yo_valid_volume() { printf '%s' "$1" | grep -Eq '^[0-9]+$' && [ "$1" -ge 0 ] && [ "$1" -le 100 ]; }
+yo_valid_name() { [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$ ]]; }
 
-# Populates YO_APPROVAL, YO_TASK_COMPLETE, YO_VOLUME, YO_MUTED. Missing or invalid values fall back to defaults.
+# Leading zeros are rejected: "08" is invalid JSON and an octal error in shell arithmetic.
+yo_valid_volume() { [[ "$1" =~ ^(100|[1-9]?[0-9])$ ]]; }
+
+# Missing or invalid values fall back to defaults.
 yo_load_config() {
   YO_APPROVAL=$YO_DEFAULT_APPROVAL
   YO_TASK_COMPLETE=$YO_DEFAULT_TASK_COMPLETE
   YO_VOLUME=$YO_DEFAULT_VOLUME
   YO_MUTED=false
   [ -r "$YO_CONFIG" ] || return 0
-  local json v
+  local json value
   json=$(cat "$YO_CONFIG" 2>/dev/null) || return 0
-  v=$(yo_json_get "$json" approval);      yo_valid_name "$v"   && YO_APPROVAL=$v
-  v=$(yo_json_get "$json" task_complete); yo_valid_name "$v"   && YO_TASK_COMPLETE=$v
-  v=$(yo_json_get "$json" volume);        yo_valid_volume "$v" && YO_VOLUME=$v
-  v=$(yo_json_get "$json" muted);         [ "$v" = true ]      && YO_MUTED=true
+  value=$(yo_json_get "$json" approval);      yo_valid_name "$value"   && YO_APPROVAL=$value
+  value=$(yo_json_get "$json" task_complete); yo_valid_name "$value"   && YO_TASK_COMPLETE=$value
+  value=$(yo_json_get "$json" volume);        yo_valid_volume "$value" && YO_VOLUME=$value
+  value=$(yo_json_get "$json" muted);         [ "$value" = true ]      && YO_MUTED=true
   return 0
 }
 
 yo_save_config() {
-  mkdir -p "$YO_DATA_U" 2>/dev/null || return 1
-  local tmp="$YO_CONFIG.tmp.$$"
+  mkdir -p "$YO_DATA_DIR" 2>/dev/null || return 1
+  local temp_file="$YO_CONFIG.tmp.$$"
   printf '{\n  "approval": "%s",\n  "task_complete": "%s",\n  "volume": %s,\n  "muted": %s\n}\n' \
-    "$YO_APPROVAL" "$YO_TASK_COMPLETE" "$YO_VOLUME" "$YO_MUTED" > "$tmp" && mv -f "$tmp" "$YO_CONFIG"
+    "$YO_APPROVAL" "$YO_TASK_COMPLETE" "$YO_VOLUME" "$YO_MUTED" 2>/dev/null > "$temp_file" && mv -f "$temp_file" "$YO_CONFIG"
 }
 
 # ---------- sounds ----------
 
-# yo_sound_path NAME -> prints the wav path. User sounds win over built-in ones. Exit 1 if not found.
+# User sounds win over built-in ones with the same name.
 yo_sound_path() {
-  local name="$1"
+  local name="$1" folder
   yo_valid_name "$name" || return 1
-  if [ -r "$YO_USER_SOUNDS/$name.wav" ]; then printf '%s' "$YO_USER_SOUNDS/$name.wav"; return 0; fi
-  if [ -r "$YO_BUILTIN_SOUNDS/$name.wav" ]; then printf '%s' "$YO_BUILTIN_SOUNDS/$name.wav"; return 0; fi
+  for folder in "$YO_USER_SOUNDS" "$YO_BUILTIN_SOUNDS"; do
+    if [ -r "$folder/$name.wav" ]; then printf '%s' "$folder/$name.wav"; return 0; fi
+  done
   return 1
 }
 
-# yo_list_sounds -> one "name<TAB>source" per line, user sounds first, deduped.
+# Prints one "name<TAB>source" per line.
 yo_list_sounds() {
-  local f n
-  for f in "$YO_USER_SOUNDS"/*.wav; do
-    [ -r "$f" ] || continue
-    n=$(basename "$f" .wav); yo_valid_name "$n" && printf '%s\tyours\n' "$n"
+  local file name
+  for file in "$YO_USER_SOUNDS"/*.wav; do
+    [ -r "$file" ] || continue
+    name=$(basename "$file" .wav)
+    yo_valid_name "$name" && printf '%s\tyours\n' "$name"
   done
-  for f in "$YO_BUILTIN_SOUNDS"/*.wav; do
-    [ -r "$f" ] || continue
-    n=$(basename "$f" .wav)
-    yo_valid_name "$n" || continue
-    [ -r "$YO_USER_SOUNDS/$n.wav" ] && continue
-    printf '%s\tbuilt-in\n' "$n"
+  for file in "$YO_BUILTIN_SOUNDS"/*.wav; do
+    [ -r "$file" ] || continue
+    name=$(basename "$file" .wav)
+    [ -r "$YO_USER_SOUNDS/$name.wav" ] || printf '%s\tbuilt-in\n' "$name"
+  done
+}
+
+# Prints files in the user sounds folder that cannot be used under their current name.
+yo_list_unusable_sounds() {
+  local file filename
+  for file in "$YO_USER_SOUNDS"/*; do
+    [ -f "$file" ] || continue
+    filename=$(basename "$file")
+    case "$filename" in
+      *.wav) yo_valid_name "${filename%.wav}" || printf '%s\n' "$filename" ;;
+      *) printf '%s\n' "$filename" ;;
+    esac
   done
 }
 
 # ---------- focus detection ----------
-# 0 = our session is focused, 1 = something else is, 2 = unknown, 3 = headless (Windows only).
-# Finds the frontmost window's PID and checks it against our own ancestor chain.
 
-yo_pid_is_ancestor() {
-  local target="$1" p=$$ n=0
-  while [ -n "$p" ] && [ "$p" -gt 1 ] 2>/dev/null && [ $n -lt 40 ]; do
-    [ "$p" = "$target" ] && return 0
-    p=$(ps -o ppid= -p "$p" 2>/dev/null | tr -d ' ')
-    n=$((n + 1))
-  done
-  return 1
-}
-
-# yo_ancestor_pids -> prints our ancestor chain, one PID per line, nearest first (stops at PID 1).
+# Prints our ancestor PIDs, nearest first. Fails if the chain could not be followed to the top.
 yo_ancestor_pids() {
-  local p=$$ n=0
-  while [ -n "$p" ] && [ "$p" -gt 1 ] 2>/dev/null && [ $n -lt 40 ]; do
-    printf '%s\n' "$p"
-    p=$(ps -o ppid= -p "$p" 2>/dev/null | tr -d ' ')
-    n=$((n + 1))
+  local pid=$$ depth=0
+  while [ -n "$pid" ] && [ "$pid" -gt 1 ] 2>/dev/null && [ "$depth" -lt 40 ]; do
+    printf '%s\n' "$pid"
+    pid=$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ')
+    depth=$((depth + 1))
   done
+  [ -n "$pid" ]
 }
 
-# yo_has_ui_ancestor: 0 = an ancestor has a real window (human may be waiting), 1 = no such
-# ancestor (spawned by a daemon/SDK worker, nobody waiting), 2 = unknown.
+# The first call can block on the macOS permission dialog; give up before the hook times out.
+yo_ask_system_events() {
+  perl -e 'alarm 3; exec @ARGV' osascript -e "tell application \"System Events\" to get $1" 2>/dev/null
+}
+
+# 0 = an ancestor is an app or terminal, 1 = none is (headless worker), 2 = unknown.
 yo_has_ui_ancestor() {
-  local p
+  local pid ancestor_pids chain_complete=true
+  ancestor_pids=$(yo_ancestor_pids) || chain_complete=false
   case "$YO_OS" in
     mac)
-      local ids
-      ids=$(osascript -e 'tell application "System Events" to get unix id of every application process' 2>/dev/null) || return 2
-      [ -n "$ids" ] || return 2
-      ids=",$(printf '%s' "$ids" | tr -d ' '),"
-      for p in $(yo_ancestor_pids); do
-        case "$ids" in *",$p,"*) return 0 ;; esac
+      local app_pids command_path
+      app_pids=$(yo_ask_system_events 'unix id of every application process') || return 2
+      [ -n "$app_pids" ] || return 2
+      app_pids=",$(printf '%s' "$app_pids" | tr -d ' '),"
+      for pid in $ancestor_pids; do
+        case "$app_pids" in *",$pid,"*) return 0 ;; esac
+        # These servers detach from the terminal app, but a person is still there.
+        command_path=$(ps -o comm= -p "$pid" 2>/dev/null)
+        # Sessions started with `claude --bg` run from this app bundle, outside any terminal.
+        case "$command_path" in */ClaudeCode.app/*) return 0 ;; esac
+        case "${command_path##*/}" in
+          tmux*|tmate|screen|SCREEN|zellij|dtach|abduco|wezterm-mux-server|iTermServer*|[Ee]macs*) return 0 ;;
+        esac
       done
+      [ "$chain_complete" = true ] || return 2
       return 1
       ;;
     linux)
-      local tty
-      for p in $(yo_ancestor_pids); do
-        tty=$(ps -o tty= -p "$p" 2>/dev/null | tr -d ' ')
-        [ -n "$tty" ] && [ "$tty" != "?" ] && [ "$tty" != "??" ] && return 0
-        if command -v xdotool >/dev/null 2>&1; then
-          [ -n "$(xdotool search --pid "$p" 2>/dev/null)" ] && return 0
-        fi
+      local tty have_xdotool=false
+      command -v xdotool >/dev/null 2>&1 && have_xdotool=true
+      for pid in $ancestor_pids; do
+        tty=$(ps -o tty= -p "$pid" 2>/dev/null | tr -d ' ')
+        [ -n "$tty" ] && [ "$tty" != "?" ] && return 0
+        [ "$have_xdotool" = true ] && [ -n "$(xdotool search --pid "$pid" 2>/dev/null)" ] && return 0
       done
-      command -v xdotool >/dev/null 2>&1 && return 1
-      return 2
-      ;;
-    windows)
-      # focus.ps1 reports "headless" when no ancestor owns a window; handled in yo_is_focused.
-      return 2
+      [ "$chain_complete" = true ] || return 2
+      # xdotool cannot see native Wayland windows, so finding none proves nothing there.
+      [ "$have_xdotool" = true ] && [ -z "${WAYLAND_DISPLAY:-}" ] || return 2
+      [ -z "${DISPLAY:-}" ] || xdotool getdisplaygeometry >/dev/null 2>&1 || return 2
+      return 1
       ;;
     *) return 2 ;;
   esac
@@ -187,80 +192,102 @@ yo_powershell() {
   else return 1; fi
 }
 
-yo_is_focused() {
-  local front
+# Git Bash children often have no living Windows parent, so the Windows ancestor walk has to
+# start from the outermost bash, the one Claude launched. Prints 0 if it cannot be found.
+yo_outermost_bash_windows_pid() {
+  local pid=$$ parent_pid
+  while parent_pid=$(cat "/proc/$pid/ppid" 2>/dev/null) && [ "${parent_pid:-0}" -gt 1 ]; do
+    pid=$parent_pid
+  done
+  cat "/proc/$pid/winpid" 2>/dev/null || echo 0
+}
+
+# Prints the PID that owns the focused window, or nothing if it cannot be determined.
+yo_focused_pid() {
   case "$YO_OS" in
     mac)
-      front=$(osascript -e 'tell application "System Events" to get unix id of first application process whose frontmost is true' 2>/dev/null) || return 2
-      printf '%s' "$front" | grep -Eq '^[0-9]+$' || return 2
-      yo_pid_is_ancestor "$front" && return 0
-      return 1
+      yo_ask_system_events 'unix id of first application process whose frontmost is true'
       ;;
     linux)
-      command -v xdotool >/dev/null 2>&1 || return 2
-      front=$(xdotool getactivewindow getwindowpid 2>/dev/null) || return 2
-      printf '%s' "$front" | grep -Eq '^[0-9]+$' || return 2
-      yo_pid_is_ancestor "$front" && return 0
-      return 1
+      [ -z "${WAYLAND_DISPLAY:-}" ] && xdotool getactivewindow getwindowpid 2>/dev/null
       ;;
-    windows)
-      local ps; ps=$(yo_powershell) || return 2
-      local out
-      out=$("$ps" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$(yo_wpath "$YO_ROOT_U/scripts/win/focus.ps1")" 2>/dev/null | tr -d '\r\n')
-      case "$out" in
-        focused) return 0 ;;
-        unfocused) return 1 ;;
-        headless) return 3 ;;
-        *) return 2 ;;
-      esac
-      ;;
-    *) return 2 ;;
   esac
+}
+
+# Prints focused | unfocused | headless | unknown.
+yo_session_state() {
+  if [ "$YO_OS" = windows ]; then
+    local powershell_command state
+    powershell_command=$(yo_powershell) || { echo unknown; return; }
+    # Give up before the hook itself times out.
+    state=$(/usr/bin/timeout 5 "$powershell_command" -NoProfile -NonInteractive -ExecutionPolicy Bypass \
+      -File "$(yo_to_windows_path "$YO_ROOT_DIR/scripts/win/focus.ps1")" \
+      -StartPid "$(yo_outermost_bash_windows_pid)" 2>/dev/null | tr -d '\r\n')
+    case "$state" in
+      focused|unfocused|headless) echo "$state" ;;
+      *) echo unknown ;;
+    esac
+    return
+  fi
+
+  yo_has_ui_ancestor
+  case $? in
+    1) echo headless; return ;;
+    2) echo unknown; return ;;
+  esac
+
+  local focused_pid
+  focused_pid=$(yo_focused_pid)
+  if ! [[ "$focused_pid" =~ ^[0-9]+$ ]]; then echo unknown
+  elif yo_ancestor_pids | grep -qx "$focused_pid"; then echo focused
+  else echo unfocused
+  fi
 }
 
 # ---------- playback ----------
-# yo_play FILE VOLUME(0-100). Detached so the calling hook returns immediately.
 
-# 0-100 -> 0.00-1.00 (kept in a function: bash 3.2 mis-parses escaped quotes inside "$(...)")
-yo_frac() { awk -v v="$1" 'BEGIN { printf "%.2f", v / 100 }'; }
+# 0-100 -> 0.00-1.00. The C locale keeps the decimal separator a dot.
+yo_volume_fraction() { LC_ALL=C awk -v volume="$1" 'BEGIN { printf "%.2f", volume / 100 }'; }
 
-yo_play() {
-  local file="$1" vol="${2:-$YO_DEFAULT_VOLUME}"
-  [ -r "$file" ] || return 1
-  yo_valid_volume "$vol" || vol=$YO_DEFAULT_VOLUME
-  case "$YO_OS" in
-    mac)
-      # afplay volume is 0.0 to 1.0
-      nohup afplay -v "$(yo_frac "$vol")" "$file" >/dev/null 2>&1 </dev/null &
-      ;;
-    linux)
-      if command -v paplay >/dev/null 2>&1; then
-        nohup paplay --volume="$((vol * 65536 / 100))" "$file" >/dev/null 2>&1 </dev/null &
-      elif command -v pw-play >/dev/null 2>&1; then
-        nohup pw-play --volume="$(yo_frac "$vol")" "$file" >/dev/null 2>&1 </dev/null &
-      elif command -v ffplay >/dev/null 2>&1; then
-        nohup ffplay -nodisp -autoexit -loglevel quiet -volume "$vol" "$file" >/dev/null 2>&1 </dev/null &
-      elif command -v aplay >/dev/null 2>&1; then
-        nohup aplay -q "$file" >/dev/null 2>&1 </dev/null &
-      else
-        return 1
-      fi
-      ;;
-    windows)
-      local ps; ps=$(yo_powershell) || return 1
-      nohup "$ps" -NoProfile -NonInteractive -ExecutionPolicy Bypass \
-        -File "$(yo_wpath "$YO_ROOT_U/scripts/win/play.ps1")" \
-        -Path "$(yo_wpath "$file")" -Volume "$(yo_frac "$vol")" \
-        >/dev/null 2>&1 </dev/null &
-      ;;
-    *) return 1 ;;
-  esac
-  return 0
+# Tries each installed player until one works.
+yo_play_linux() {
+  local file="$1" volume="$2"
+  paplay --volume="$((volume * 65536 / 100))" "$file" && return
+  pw-play --volume="$(yo_volume_fraction "$volume")" "$file" && return
+  ffplay -nodisp -autoexit -loglevel quiet -volume "$volume" "$file" && return
+  aplay -q "$file"
 }
 
-# Same as yo_play but waits for the clip to finish. Used by preview/test so output arrives after the sound.
-yo_play_wait() {
-  yo_play "$@" || return 1
-  wait 2>/dev/null
-  return 0
+# Blocks until the clip ends and reports whether a player succeeded.
+yo_play() {
+  local file="$1" volume="$2"
+  [ -r "$file" ] || return 1
+  [ "$volume" -eq 0 ] && return 0
+  case "$YO_OS" in
+    mac) afplay -v "$(yo_volume_fraction "$volume")" "$file" ;;
+    linux) yo_play_linux "$file" "$volume" ;;
+    windows)
+      local powershell_command
+      powershell_command=$(yo_powershell) || return 1
+      "$powershell_command" -NoProfile -NonInteractive -ExecutionPolicy Bypass \
+        -File "$(yo_to_windows_path "$YO_ROOT_DIR/scripts/win/play.ps1")" \
+        -Path "$(yo_to_windows_path "$file")" -Volume "$(yo_volume_fraction "$volume")"
+      ;;
+    *) return 1 ;;
+  esac >/dev/null 2>&1 </dev/null
+}
+
+# Plays an event's chosen sound, or its built-in default if that one is missing or broken.
+# Sets YO_PLAYED_SOUND to the name that played.
+yo_play_event() {
+  local chosen_name default_name chosen_file
+  case "$1" in
+    approval)      chosen_name=$YO_APPROVAL;      default_name=$YO_DEFAULT_APPROVAL ;;
+    task_complete) chosen_name=$YO_TASK_COMPLETE; default_name=$YO_DEFAULT_TASK_COMPLETE ;;
+    *) return 1 ;;
+  esac
+  YO_PLAYED_SOUND=$chosen_name
+  chosen_file=$(yo_sound_path "$chosen_name") && yo_play "$chosen_file" "$YO_VOLUME" && return 0
+  YO_PLAYED_SOUND=$default_name
+  yo_play "$YO_BUILTIN_SOUNDS/$default_name.wav" "$YO_VOLUME"
 }
